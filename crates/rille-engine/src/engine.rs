@@ -110,10 +110,9 @@ impl Engine {
         let mut fx_state = [FxState::default(); FX_UNITS];
         // Default effects: Delay / Reverb / Filter, and Flanger / Gater / Beatmasher.
         for (u, unit) in fx.iter_mut().enumerate() {
-            for slot in 0..3 {
-                let e = 1 + u * 3 + slot;
-                unit.select_effect(slot, e);
-                fx_state[u].effects[slot] = e;
+            for (slot, effect) in fx_state[u].effects.iter_mut().enumerate() {
+                *effect = 1 + u * 3 + slot;
+                unit.select_effect(slot, *effect);
             }
             unit.set_dry_wet(0.5);
             fx_state[u].dry_wet = 0.5;

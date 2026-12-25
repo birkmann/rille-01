@@ -23,6 +23,9 @@ const FIRST_BATCH: usize = 16;
 const BATCH: usize = 64;
 /// How often the browser is told to re-read the folder while reading.
 const NOTIFY_EVERY: Duration = Duration::from_millis(400);
+/// Added to [`NOTIFY_EVERY`] per file: re-reading a big folder is work for the
+/// UI thread, so it happens less often (about 6 s apart with 29,000 files).
+const NOTIFY_PER_FILE: Duration = Duration::from_micros(200);
 
 /// A drive's Serato tracks, with the database's modification time.
 type SeratoDb = (Option<std::time::SystemTime>, Arc<HashMap<PathBuf, FileMeta>>);
@@ -177,6 +180,7 @@ impl App {
         mut read: impl FnMut(&[PathBuf]),
     ) {
         let total = files.len();
+        let notify_every = NOTIFY_EVERY + NOTIFY_PER_FILE * u32::try_from(total).unwrap_or(u32::MAX);
         let mut done = 0;
         let mut last_notify = Instant::now();
         let mut size = FIRST_BATCH;
@@ -185,7 +189,7 @@ impl App {
             read(chunk);
             done += chunk.len();
             size = BATCH;
-            if done == chunk.len() || done == total || last_notify.elapsed() >= NOTIFY_EVERY {
+            if done == chunk.len() || done == total || last_notify.elapsed() >= notify_every {
                 last_notify = Instant::now();
                 self.notify(UiEvent::FolderMetaChanged(dir.to_owned()));
                 if total > FIRST_BATCH {

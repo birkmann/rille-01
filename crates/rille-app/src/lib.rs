@@ -9,6 +9,7 @@ pub mod drums;
 mod engine_slot;
 pub mod explorer;
 mod folder_meta;
+mod folder_view;
 pub mod record;
 pub mod remix;
 pub mod settings;
@@ -39,6 +40,7 @@ pub use audio::AudioStatus;
 pub use beatport::{BeatportList, BeatportStatus, CacheUsage, DownloadState, DownloadsStatus};
 use engine_slot::EngineSlot;
 use explorer::FolderTree;
+pub use folder_view::{FolderQuery, FolderView};
 pub use remix::{RemixCell, RemixSet};
 pub use rille_beatport::Quality as BeatportQuality;
 pub use rille_library::{HistorySession, PlaylistNode};
@@ -79,6 +81,10 @@ pub enum UiEvent {
     DrumsChanged,
     /// Tags of more files in this explorer folder were read.
     FolderMetaChanged(PathBuf),
+    /// The requested folder's rows are there (see [`App::take_folder_view`]).
+    FolderViewReady,
+    /// The explorer tree has other subfolders (see [`App::subfolders`]).
+    ExplorerChanged,
 }
 
 /// The analysis queue's state for the status bar.
@@ -273,6 +279,8 @@ pub struct App {
     drives: Mutex<(Instant, Vec<PathBuf>)>,
     /// Reads tags of explorer folders in the background.
     folder_meta: folder_meta::FolderMetaState,
+    /// Lists explorer folders in the background.
+    folder_view: folder_view::FolderViewState,
     /// This app, for work that must outlive a `&self` call.
     me: Weak<App>,
 }
@@ -334,6 +342,7 @@ impl App {
             recording_on: Arc::new(AtomicBool::new(false)),
             stems: stems::StemsState::default(),
             folder_meta: folder_meta::FolderMetaState::default(),
+            folder_view: folder_view::FolderViewState::default(),
             drives: Mutex::new((Instant::now(), explorer::drives())),
             paths,
         });
@@ -1520,12 +1529,29 @@ impl App {
 
     /// Imports the audio files in `dir` (and below with `recursive`).
     pub fn import_folder(self: &Arc<Self>, dir: &Path, recursive: bool, analyze: bool) {
-        let files = explorer::audio_files(dir, recursive);
-        if files.is_empty() {
-            self.notify(UiEvent::Status(format!("No audio files in {}", dir.display())));
-            return;
+        self.with_folder(dir, move |app, dir| {
+            let files = explorer::audio_files(dir, recursive);
+            if files.is_empty() {
+                app.notify(UiEvent::Status(format!("No audio files in {}", dir.display())));
+                return;
+            }
+            app.import_paths(files, analyze);
+        });
+    }
+
+    /// Analyzes the audio files in `dir` (and below with `recursive`), see
+    /// [`App::analyze_paths`].
+    pub fn analyze_folder(self: &Arc<Self>, dir: &Path, recursive: bool, force: bool) {
+        self.with_folder(dir, move |app, dir| app.analyze_paths(explorer::audio_files(dir, recursive), force));
+    }
+
+    /// Runs `f` on its own thread: going through a folder can take long.
+    fn with_folder(self: &Arc<Self>, dir: &Path, f: impl FnOnce(&Arc<Self>, &Path) + Send + 'static) {
+        self.notify(UiEvent::Status(format!("Reading {}…", dir.display())));
+        let (app, dir) = (self.clone(), dir.to_owned());
+        if let Err(e) = std::thread::Builder::new().name("folder-files".into()).spawn(move || f(&app, &dir)) {
+            self.notify(UiEvent::Status(format!("Cannot read the folder: {e}")));
         }
-        self.import_paths(files, analyze);
     }
 
     /// Imports a folder and mirrors it as a playlist of the same name. With
@@ -1533,12 +1559,14 @@ impl App {
     /// holding its own playlists. Importing again reuses the playlists and
     /// only adds files that are new.
     pub fn import_folder_as_playlist(self: &Arc<Self>, dir: &Path, recursive: bool, analyze: bool) {
-        let tree = explorer::folder_tree(dir, recursive);
-        if tree.is_empty() {
-            self.notify(UiEvent::Status(format!("No audio files in {}", dir.display())));
-            return;
-        }
-        self.import_in_background(tree.all_files(), analyze, Some(tree));
+        self.with_folder(dir, move |app, dir| {
+            let tree = explorer::folder_tree(dir, recursive);
+            if tree.is_empty() {
+                app.notify(UiEvent::Status(format!("No audio files in {}", dir.display())));
+                return;
+            }
+            app.import_in_background(tree.all_files(), analyze, Some(tree));
+        });
     }
 
     /// Queues collection tracks for analysis ahead of the background pass.
@@ -1749,13 +1777,17 @@ impl App {
     /// while browsing. Files not fully read yet show what is known so far
     /// (a Serato database, tags without covers, else a title from the file
     /// name; id −1) and are read in the background; a
-    /// [`UiEvent::FolderMetaChanged`] follows each batch.
+    /// [`UiEvent::FolderMetaChanged`] follows each batch. Waits for the disk:
+    /// the UI uses [`App::request_folder_view`].
     pub fn folder_rows(self: &Arc<Self>, dir: &Path) -> Vec<TrackRow> {
-        let files = explorer::audio_files(dir, false);
+        self.folder_rows_with(dir, &self.library.lock().expect("library lock"))
+    }
+
+    fn folder_rows_with(self: &Arc<Self>, dir: &Path, lib: &Library) -> Vec<TrackRow> {
         let canon_dir = dir.canonicalize().unwrap_or_else(|_| dir.to_owned());
-        let canon: Vec<PathBuf> = files.iter().map(|p| p.canonicalize().unwrap_or_else(|_| p.clone())).collect();
+        let (files, canon): (Vec<PathBuf>, Vec<PathBuf>) =
+            explorer::audio_files_canonical(dir, &canon_dir).into_iter().unzip();
         let (known, cached) = {
-            let lib = self.library.lock().expect("library lock");
             let known: HashMap<PathBuf, TrackRow> = lib
                 .tracks_under(&canon_dir, false)
                 .unwrap_or_default()
@@ -2293,38 +2325,41 @@ fn hotcues_from(cues: &TrackCues) -> [Option<Hotcue>; HOTCUES] {
 }
 
 pub fn sort_rows(rows: &mut [TrackRow], key: SortKey, descending: bool) {
-    let lower = |s: &str| s.to_lowercase();
-    rows.sort_by(|a, b| {
-        let o = match key {
-            SortKey::Artist => {
-                lower(&a.artist).cmp(&lower(&b.artist)).then_with(|| lower(&a.title).cmp(&lower(&b.title)))
-            }
-            SortKey::Title => lower(&a.title).cmp(&lower(&b.title)),
-            SortKey::Album => lower(&a.album).cmp(&lower(&b.album)),
-            SortKey::Label => lower(&a.label).cmp(&lower(&b.label)),
-            SortKey::Genre => lower(&a.genre).cmp(&lower(&b.genre)),
-            SortKey::Bpm => a.bpm.unwrap_or(0.0).total_cmp(&b.bpm.unwrap_or(0.0)),
-            SortKey::Key => {
-                let k =
-                    |r: &TrackRow| r.key.map_or(99, |k| u16::from(k.camelot_number()) * 2 + u16::from(!k.is_minor()));
-                k(a).cmp(&k(b))
-            }
-            SortKey::Rating => a.rating.cmp(&b.rating),
-            SortKey::Duration => a.duration_secs.total_cmp(&b.duration_secs),
-            SortKey::Added => a.date_added.cmp(&b.date_added),
-            SortKey::PlayCount => a.play_count.cmp(&b.play_count),
-            SortKey::FileName => a.path.file_name().cmp(&b.path.file_name()),
-            SortKey::Remixer => lower(&a.remixer).cmp(&lower(&b.remixer)),
-            SortKey::Comment => lower(&a.comment).cmp(&lower(&b.comment)),
-            SortKey::Year => a.year.cmp(&b.year),
-            SortKey::Bitrate => a.bitrate.cmp(&b.bitrate),
-            SortKey::SampleRate => a.sample_rate.cmp(&b.sample_rate),
-            SortKey::FileSize => a.file_size.cmp(&b.file_size),
-            SortKey::LastPlayed => a.last_played.cmp(&b.last_played),
-            SortKey::Path => a.path.cmp(&b.path),
-        };
-        if descending { o.reverse() } else { o }
-    });
+    use std::cmp::{Ordering, Reverse};
+    // Text is lowercased once per row, not once per comparison: that takes
+    // seconds with tens of thousands of rows.
+    fn text<K: Ord>(rows: &mut [TrackRow], descending: bool, f: impl Fn(&TrackRow) -> K) {
+        if descending { rows.sort_by_cached_key(|r| Reverse(f(r))) } else { rows.sort_by_cached_key(f) }
+    }
+    fn by(rows: &mut [TrackRow], descending: bool, f: impl Fn(&TrackRow, &TrackRow) -> Ordering) {
+        rows.sort_by(|a, b| if descending { f(a, b).reverse() } else { f(a, b) });
+    }
+    let d = descending;
+    match key {
+        SortKey::Artist => text(rows, d, |r| (r.artist.to_lowercase(), r.title.to_lowercase())),
+        SortKey::Title => text(rows, d, |r| r.title.to_lowercase()),
+        SortKey::Album => text(rows, d, |r| r.album.to_lowercase()),
+        SortKey::Label => text(rows, d, |r| r.label.to_lowercase()),
+        SortKey::Genre => text(rows, d, |r| r.genre.to_lowercase()),
+        SortKey::Remixer => text(rows, d, |r| r.remixer.to_lowercase()),
+        SortKey::Comment => text(rows, d, |r| r.comment.to_lowercase()),
+        SortKey::Bpm => by(rows, d, |a, b| a.bpm.unwrap_or(0.0).total_cmp(&b.bpm.unwrap_or(0.0))),
+        SortKey::Key => by(rows, d, |a, b| {
+            let k = |r: &TrackRow| r.key.map_or(99, |k| u16::from(k.camelot_number()) * 2 + u16::from(!k.is_minor()));
+            k(a).cmp(&k(b))
+        }),
+        SortKey::Rating => by(rows, d, |a, b| a.rating.cmp(&b.rating)),
+        SortKey::Duration => by(rows, d, |a, b| a.duration_secs.total_cmp(&b.duration_secs)),
+        SortKey::Added => by(rows, d, |a, b| a.date_added.cmp(&b.date_added)),
+        SortKey::PlayCount => by(rows, d, |a, b| a.play_count.cmp(&b.play_count)),
+        SortKey::FileName => by(rows, d, |a, b| a.path.file_name().cmp(&b.path.file_name())),
+        SortKey::Year => by(rows, d, |a, b| a.year.cmp(&b.year)),
+        SortKey::Bitrate => by(rows, d, |a, b| a.bitrate.cmp(&b.bitrate)),
+        SortKey::SampleRate => by(rows, d, |a, b| a.sample_rate.cmp(&b.sample_rate)),
+        SortKey::FileSize => by(rows, d, |a, b| a.file_size.cmp(&b.file_size)),
+        SortKey::LastPlayed => by(rows, d, |a, b| a.last_played.cmp(&b.last_played)),
+        SortKey::Path => by(rows, d, |a, b| a.path.cmp(&b.path)),
+    }
 }
 
 /// Scope helper for the UI: is this control handled per deck?

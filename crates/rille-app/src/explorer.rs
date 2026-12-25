@@ -98,7 +98,7 @@ fn hidden(p: &Path) -> bool {
 /// Subfolders of `dir`, hidden ones left out, sorted by name (case-insensitive).
 pub fn subfolders(dir: &Path) -> Vec<PathBuf> {
     let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
-    let mut out: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir() && !hidden(p)).collect();
+    let mut out: Vec<PathBuf> = rd.flatten().filter(entry_is_dir).map(|e| e.path()).filter(|p| !hidden(p)).collect();
     sort_by_name(&mut out);
     out
 }
@@ -106,7 +106,50 @@ pub fn subfolders(dir: &Path) -> Vec<PathBuf> {
 /// Whether `dir` has any subfolder (for the tree's expand arrow), without
 /// listing all of them.
 pub fn has_subfolders(dir: &Path) -> bool {
-    std::fs::read_dir(dir).is_ok_and(|rd| rd.flatten().any(|e| !hidden(&e.path()) && e.path().is_dir()))
+    std::fs::read_dir(dir).is_ok_and(|rd| rd.flatten().any(|e| !hidden(&e.path()) && entry_is_dir(&e)))
+}
+
+/// Whether an entry is a folder (or a link to one). Only links need a disk
+/// access of their own: one per file takes seconds in a big folder on a stick.
+fn entry_is_dir(e: &std::fs::DirEntry) -> bool {
+    match e.file_type() {
+        Ok(t) if !t.is_symlink() => t.is_dir(),
+        _ => e.path().is_dir(),
+    }
+}
+
+/// The entries of `dir`, looked up once in the drive's own order. exFAT finds
+/// a file by going through the folder from the last one found, so in any other
+/// order (sorted, say) a stick with 29,000 files in a folder takes over a
+/// minute instead of 0.2 s. The system remembers them for what follows.
+fn entries(dir: &Path) -> Vec<std::fs::DirEntry> {
+    let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
+    let entries: Vec<_> = rd.flatten().collect();
+    for e in &entries {
+        let _ = e.metadata();
+    }
+    entries
+}
+
+/// The audio files directly in `dir`, sorted, each with its canonical path.
+/// `canon_dir` is `dir`'s canonical path; only links are resolved on disk.
+pub(crate) fn audio_files_canonical(dir: &Path, canon_dir: &Path) -> Vec<(PathBuf, PathBuf)> {
+    let mut out: Vec<(PathBuf, PathBuf)> = entries(dir)
+        .into_iter()
+        .filter_map(|e| {
+            let p = e.path();
+            if hidden(&p) || !is_supported(&p) || entry_is_dir(&e) {
+                return None;
+            }
+            let canon = match e.file_type() {
+                Ok(t) if !t.is_symlink() => canon_dir.join(e.file_name()),
+                _ => p.canonicalize().unwrap_or_else(|_| p.clone()),
+            };
+            Some((p, canon))
+        })
+        .collect();
+    out.sort_by_cached_key(|(p, _)| p.to_string_lossy().to_lowercase());
+    out
 }
 
 /// Supported audio files in `dir` (and below with `recursive`), sorted.
@@ -156,13 +199,12 @@ pub fn folder_tree(dir: &Path, recursive: bool) -> FolderTree {
 }
 
 fn collect(dir: &Path, recursive: bool, out: &mut Vec<PathBuf>, depth: usize) {
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
-    for e in rd.flatten() {
+    for e in entries(dir) {
         let p = e.path();
         if hidden(&p) {
             continue;
         }
-        if p.is_dir() {
+        if entry_is_dir(&e) {
             if recursive && depth < 32 {
                 collect(&p, recursive, out, depth + 1);
             }
@@ -277,6 +319,21 @@ mod tests {
         assert!(has_subfolders(d) && !has_subfolders(&d.join("A sub")));
         assert_eq!(names(audio_files(d, false)), ["a.FLAC", "z.mp3"]);
         assert_eq!(names(audio_files(d, true)), ["a.FLAC", "b sub/deeper/y.aiff", "b sub/x.wav", "z.mp3"]);
+
+        // The browser's listing: the same files, with links resolved.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(d.join("b sub/x.wav"), d.join("link.wav")).unwrap();
+            std::os::unix::fs::symlink(d.join("A sub"), d.join("folder.mp3")).unwrap();
+            let canon = d.canonicalize().unwrap();
+            let listed = audio_files_canonical(d, &canon);
+            assert_eq!(names(listed.iter().map(|(p, _)| p.clone()).collect()), ["a.FLAC", "link.wav", "z.mp3"]);
+            for (p, c) in &listed {
+                assert_eq!(*c, p.canonicalize().unwrap());
+            }
+            std::fs::remove_file(d.join("link.wav")).unwrap();
+            std::fs::remove_file(d.join("folder.mp3")).unwrap();
+        }
 
         // "A sub" holds no audio and is left out.
         let tree = folder_tree(d, true);

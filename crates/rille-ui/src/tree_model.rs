@@ -16,6 +16,8 @@ pub mod qobject {
         type QModelIndex = cxx_qt_lib::QModelIndex;
         include!("cxx-qt-lib/qstring.h");
         type QString = cxx_qt_lib::QString;
+        include!("cxx-qt-lib/qlist.h");
+        type QList_i32 = cxx_qt_lib::QList<i32>;
     }
 
     unsafe extern "RustQt" {
@@ -61,11 +63,28 @@ pub mod qobject {
 
     unsafe extern "RustQt" {
         #[inherit]
-        #[cxx_name = "beginResetModel"]
-        fn begin_reset_model(self: Pin<&mut BrowserTreeModel>);
+        #[cxx_name = "beginInsertRows"]
+        fn begin_insert_rows(self: Pin<&mut BrowserTreeModel>, parent: &QModelIndex, first: i32, last: i32);
         #[inherit]
-        #[cxx_name = "endResetModel"]
-        fn end_reset_model(self: Pin<&mut BrowserTreeModel>);
+        #[cxx_name = "endInsertRows"]
+        fn end_insert_rows(self: Pin<&mut BrowserTreeModel>);
+        #[inherit]
+        #[cxx_name = "beginRemoveRows"]
+        fn begin_remove_rows(self: Pin<&mut BrowserTreeModel>, parent: &QModelIndex, first: i32, last: i32);
+        #[inherit]
+        #[cxx_name = "endRemoveRows"]
+        fn end_remove_rows(self: Pin<&mut BrowserTreeModel>);
+        #[inherit]
+        fn index(self: &BrowserTreeModel, row: i32, column: i32, parent: &QModelIndex) -> QModelIndex;
+        #[inherit]
+        #[qsignal]
+        #[cxx_name = "dataChanged"]
+        fn data_changed(
+            self: Pin<&mut BrowserTreeModel>,
+            top_left: &QModelIndex,
+            bottom_right: &QModelIndex,
+            roles: &QList_i32,
+        );
 
         #[cxx_override]
         fn data(self: &BrowserTreeModel, index: &QModelIndex, role: i32) -> QVariant;
@@ -83,7 +102,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use cxx_qt::CxxQtType;
-use cxx_qt_lib::{QByteArray, QHash, QHashPair_i32_QByteArray, QModelIndex, QString, QVariant};
+use cxx_qt_lib::{QByteArray, QHash, QHashPair_i32_QByteArray, QList, QModelIndex, QString, QVariant};
 use rille_app::explorer::{self, PlaceKind};
 
 use crate::global::{app, path_token, token_path};
@@ -115,6 +134,7 @@ pub const BP_OFFLINE: i64 = 1;
 pub const BP_FOLDER_PLAYLISTS: i64 = -1;
 pub const BP_FOLDER_GENRES: i64 = -2;
 
+#[derive(Clone)]
 struct Node {
     label: String,
     kind: i32,
@@ -343,6 +363,9 @@ impl BrowserTreeRust {
     }
 
     fn folder(&self, path: &Path, label: String, icon: &'static str, depth: i32, out: &mut Vec<Node>) {
+        let Some(app) = app() else { return };
+        // As last read; the tree is refreshed when that changes.
+        let subfolders = app.subfolders(path).unwrap_or_default();
         let key = folder_key(path);
         let expanded = self.expanded.contains(&key);
         out.push(Node {
@@ -350,18 +373,63 @@ impl BrowserTreeRust {
             kind: KIND_FOLDER,
             id: path_token(path),
             depth,
-            expandable: explorer::has_subfolders(path),
+            expandable: !subfolders.is_empty(),
             key,
             icon,
             detail: String::new(),
         });
         if expanded && depth < 24 {
-            for sub in explorer::subfolders(path) {
+            for sub in subfolders.iter() {
                 let name = sub.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                self.folder(&sub, name, "folder", depth + 1, out);
+                self.folder(sub, name, "folder", depth + 1, out);
             }
         }
     }
+}
+
+/// A change to the shown rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RowStep {
+    Remove {
+        at: usize,
+        n: usize,
+    },
+    /// The new list's rows `at..at + n`, inserted at `at`.
+    Insert {
+        at: usize,
+        n: usize,
+    },
+}
+
+/// The steps that turn the rows `old` into `new` (keys, in order), top to
+/// bottom: before each step everything above it is as in `new`.
+fn row_steps(old: &[String], new: &[String]) -> Vec<RowStep> {
+    let mut steps = Vec::new();
+    let mut i = 0;
+    let mut j = 0;
+    while j < new.len() {
+        match old[i..].iter().position(|k| *k == new[j]) {
+            Some(0) => {
+                i += 1;
+                j += 1;
+            }
+            // Shown further down: what is in between is gone.
+            Some(n) => {
+                steps.push(RowStep::Remove { at: j, n });
+                i += n;
+            }
+            None => {
+                let rest: HashSet<&String> = old[i..].iter().collect();
+                let n = new[j..].iter().take_while(|k| !rest.contains(k)).count();
+                steps.push(RowStep::Insert { at: j, n });
+                j += n;
+            }
+        }
+    }
+    if i < old.len() {
+        steps.push(RowStep::Remove { at: j, n: old.len() - i });
+    }
+    steps
 }
 
 fn roles() -> QHash<QHashPair_i32_QByteArray> {
@@ -374,12 +442,37 @@ fn roles() -> QHash<QHashPair_i32_QByteArray> {
 
 impl qobject::BrowserTreeModel {
     fn refresh(mut self: Pin<&mut Self>) {
-        let nodes = self.rust().build();
-        self.as_mut().begin_reset_model();
-        self.as_mut().rust_mut().nodes = nodes;
-        self.as_mut().end_reset_model();
+        let mut nodes = self.rust().build();
+        // Only the rows that differ come and go, so the view keeps its place.
+        let steps = {
+            let keys = |nodes: &[Node]| nodes.iter().map(|n| n.key.clone()).collect::<Vec<_>>();
+            row_steps(&keys(&self.rust().nodes), &keys(&nodes))
+        };
+        let root = QModelIndex::default();
+        for step in steps {
+            match step {
+                RowStep::Remove { at, n } => {
+                    self.as_mut().begin_remove_rows(&root, at as i32, (at + n) as i32 - 1);
+                    self.as_mut().rust_mut().nodes.drain(at..at + n);
+                    self.as_mut().end_remove_rows();
+                }
+                RowStep::Insert { at, n } => {
+                    self.as_mut().begin_insert_rows(&root, at as i32, (at + n) as i32 - 1);
+                    // Rows before `at` are final, so it is the new list's place too.
+                    let new: Vec<Node> = nodes[at..at + n].to_vec();
+                    self.as_mut().rust_mut().nodes.splice(at..at, new);
+                    self.as_mut().end_insert_rows();
+                }
+            }
+        }
+        debug_assert_eq!(self.rust().nodes.len(), nodes.len());
+        std::mem::swap(&mut self.as_mut().rust_mut().nodes, &mut nodes);
         let n = self.rust().nodes.len() as i32;
         self.as_mut().set_count(n);
+        if n > 0 {
+            let (a, b) = (self.index(0, 0, &root), self.index(n - 1, 0, &root));
+            self.as_mut().data_changed(&a, &b, &QList::<i32>::default());
+        }
     }
 
     fn toggle(mut self: Pin<&mut Self>, row: i32) {
@@ -466,4 +559,42 @@ pub fn format_date(unix: i64) -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = if m <= 2 { y + 1 } else { y };
     format!("{y:04}-{m:02}-{d:02} {:02}:{:02}", secs / 3600, secs % 3600 / 60)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn keys(s: &str) -> Vec<String> {
+        s.chars().map(String::from).collect()
+    }
+
+    #[test]
+    fn row_steps_only_touch_what_changed() {
+        let steps = |a: &str, b: &str| row_steps(&keys(a), &keys(b));
+        assert_eq!(steps("abcd", "abcd"), []);
+        // A folder opened, and closed again.
+        assert_eq!(steps("abcd", "abxyzcd"), [RowStep::Insert { at: 2, n: 3 }]);
+        assert_eq!(steps("abxyzcd", "abcd"), [RowStep::Remove { at: 2, n: 3 }]);
+        // Two drives changed at once.
+        assert_eq!(steps("abcd", "axbcyd"), [RowStep::Insert { at: 1, n: 1 }, RowStep::Insert { at: 4, n: 1 }]);
+    }
+
+    #[test]
+    fn row_steps_always_arrive() {
+        // Also with a folder shown twice (Explorer and Music Folders).
+        let lists = ["", "a", "abc", "cba", "abab", "aab", "xaybz", "bca", "aaaa", "zabcabcz"];
+        for a in lists {
+            for b in lists {
+                let (mut rows, new) = (keys(a), keys(b));
+                for s in row_steps(&rows, &new) {
+                    match s {
+                        RowStep::Remove { at, n } => drop(rows.drain(at..at + n)),
+                        RowStep::Insert { at, n } => drop(rows.splice(at..at, new[at..at + n].to_vec())),
+                    }
+                }
+                assert_eq!(rows, new, "{a} → {b}");
+            }
+        }
+    }
 }

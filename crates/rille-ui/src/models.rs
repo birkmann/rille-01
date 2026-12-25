@@ -87,6 +87,11 @@ pub mod qobject {
         fn load_row_to_cell(self: &TrackListModel, row: i32, deck: i32, cell: i32);
 
         /// Path token of a row, for drag and drop.
+        /// Row of the track with this path token, or −1.
+        #[qinvokable]
+        #[cxx_name = "rowOfPath"]
+        fn row_of_path(self: &TrackListModel, token: i64) -> i32;
+
         #[qinvokable]
         #[cxx_name = "pathToken"]
         fn path_token(self: &TrackListModel, row: i32) -> i64;
@@ -220,7 +225,7 @@ use std::path::{Path, PathBuf};
 
 use cxx_qt::CxxQtType;
 use cxx_qt_lib::{QByteArray, QHash, QHashPair_i32_QByteArray, QList, QModelIndex, QString, QVariant};
-use rille_app::{AnalysisState, App, BeatportList, DownloadState, SortKey, Source};
+use rille_app::{AnalysisState, App, BeatportList, DownloadState, FolderQuery, SortKey, Source};
 use rille_core::GridFlags;
 use rille_library::{CoverSize, TrackRow};
 
@@ -300,6 +305,10 @@ pub struct TrackListRust {
     /// Last folder change sequence number seen (see
     /// `global::push_folder_changed`).
     folder_seen: u64,
+    /// The explorer folder whose rows are shown or on their way.
+    folder: Option<PathBuf>,
+    /// Its canonical path, known once its rows are there.
+    folder_canon: Option<PathBuf>,
 }
 
 fn roles(names: &[&str]) -> QHash<QHashPair_i32_QByteArray> {
@@ -429,6 +438,11 @@ fn thousands(n: u64) -> String {
 impl qobject::TrackListModel {
     fn refresh(mut self: Pin<&mut Self>) {
         let Some(app) = app() else { return };
+        if *self.source_kind() == 3 {
+            self.refresh_folder();
+            return;
+        }
+        self.as_mut().rust_mut().folder = None;
         let search = self.search().to_string();
         let beatport = self.rust().beatport_list();
         if let Some(list) = &beatport {
@@ -459,23 +473,9 @@ impl qobject::TrackListModel {
                 sort_key(&self.sort_key().to_string()),
                 *self.descending(),
             ),
-            3 => token_path(*self.source_id()).map(|dir| app.folder_rows(&dir)).unwrap_or_default(),
             6 => app.tracks(Source::Suggestions, &search, sort_key(&self.sort_key().to_string()), *self.descending()),
             _ => app.tracks(Source::Collection, &search, sort_key(&self.sort_key().to_string()), *self.descending()),
         };
-        if *self.source_kind() == 3 {
-            // Folders: filter by the search text here, sort by the column.
-            let needle = search.to_lowercase();
-            if !needle.is_empty() {
-                rows.retain(|r| {
-                    [&r.title, &r.artist, &r.label, &r.genre].iter().any(|f| f.to_lowercase().contains(&needle))
-                        || r.path.to_string_lossy().to_lowercase().contains(&needle)
-                });
-            }
-            if self.sort_key().to_string() != "file" || *self.descending() {
-                rille_app::sort_rows(&mut rows, sort_key(&self.sort_key().to_string()), *self.descending());
-            }
-        }
         if matches!(
             *self.source_kind(),
             KIND_BEATPORT_PLAYLIST | KIND_BEATPORT_LIST | KIND_BEATPORT_ARTIST | KIND_BEATPORT_LABEL
@@ -492,7 +492,6 @@ impl qobject::TrackListModel {
             rille_app::sort_rows(&mut rows, sort_key(&self.sort_key().to_string()), *self.descending());
         }
         let total_secs: f64 = rows.iter().map(|r| r.duration_secs).sum();
-        let new = rows.iter().filter(|r| r.id < 0 || r.guest).count();
         let scores: HashMap<i64, f32> = if *self.source_kind() == 6 {
             app.suggestions().into_iter().map(|s| (s.id, s.score)).collect()
         } else {
@@ -501,7 +500,6 @@ impl qobject::TrackListModel {
         let tracks = format!("{} tracks, {:.1} hours", rows.len(), total_secs / 3600.0 + 0.0);
         let status = beatport.as_ref().map(|l| app.beatport_status(l)).unwrap_or_default();
         let summary = match (*self.source_kind(), &beatport) {
-            (3, _) => format!("{} files, {} not in the collection", rows.len(), new),
             (6, _) => match app.suggestion_reference() {
                 Some((deck, r)) => format!(
                     "{} tracks fitting deck {}: {}",
@@ -530,7 +528,43 @@ impl qobject::TrackListModel {
             }
             _ => tracks,
         };
-        self.as_mut().set_more(status.more);
+        self.show_rows(rows, scores, summary, status.more);
+    }
+
+    /// What the browser shows of the open explorer folder.
+    fn folder_query(&self) -> Option<FolderQuery> {
+        let key = self.sort_key().to_string();
+        let descending = *self.descending();
+        Some(FolderQuery {
+            dir: token_path(*self.source_id())?,
+            search: self.search().to_string(),
+            sort: (key != "file" || descending).then(|| (sort_key(&key), descending)),
+        })
+    }
+
+    /// Folders are read in the background, however big or slow: a folder
+    /// opened anew is empty until its rows arrive (see `update_folder`), one
+    /// already shown keeps its rows until then.
+    fn refresh_folder(mut self: Pin<&mut Self>) {
+        let (Some(app), Some(query)) = (app(), self.folder_query()) else { return };
+        if self.rust().folder.as_ref() != Some(&query.dir) {
+            let mut r = self.as_mut().rust_mut();
+            r.folder = Some(query.dir.clone());
+            r.folder_canon = None;
+            self.as_mut().show_rows(Vec::new(), HashMap::new(), "Reading folder…".into(), false);
+        }
+        app.request_folder_view(query);
+    }
+
+    fn show_rows(
+        mut self: Pin<&mut Self>,
+        rows: Vec<TrackRow>,
+        scores: HashMap<i64, f32>,
+        summary: String,
+        more: bool,
+    ) {
+        let new = rows.iter().filter(|r| r.id < 0 || r.guest).count();
+        self.as_mut().set_more(more);
         let seen = changes_seq();
         // The same tracks in the same order (e.g. a track was loaded or
         // imported): update the rows in place, so the view keeps its scroll
@@ -620,13 +654,19 @@ impl qobject::TrackListModel {
     fn update_folder(mut self: Pin<&mut Self>) {
         let (dirs, seq) = folders_changed_since(self.rust().folder_seen);
         self.as_mut().rust_mut().folder_seen = seq;
-        if *self.source_kind() != 3 || dirs.is_empty() {
+        if *self.source_kind() != 3 {
             return;
         }
-        let Some(dir) = token_path(*self.source_id()) else { return };
-        let dir = dir.canonicalize().unwrap_or(dir);
-        if dirs.contains(&dir) {
-            self.refresh();
+        let (Some(app), Some(query)) = (app(), self.folder_query()) else { return };
+        if let Some(view) = app.take_folder_view(&query) {
+            let new = view.rows.iter().filter(|r| r.id < 0 || r.guest).count();
+            let summary = format!("{} files, {new} not in the collection", view.rows.len());
+            self.as_mut().rust_mut().folder_canon = Some(view.canon);
+            self.as_mut().show_rows(view.rows, HashMap::new(), summary, false);
+        }
+        // Tags were read (perhaps while the rows were on their way).
+        if !dirs.is_empty() && self.rust().folder_canon.as_ref().is_none_or(|c| dirs.contains(c)) {
+            app.request_folder_view(query);
         }
     }
 
@@ -650,6 +690,10 @@ impl qobject::TrackListModel {
 
     fn path_token(&self, row: i32) -> i64 {
         self.rust().rows.get(row.max(0) as usize).map_or(-1, |r| path_token(&r.path))
+    }
+
+    fn row_of_path(&self, token: i64) -> i32 {
+        token_path(token).and_then(|p| self.rust().rows.iter().position(|r| r.path == p)).map_or(-1, |i| i as i32)
     }
 
     fn sort_by(mut self: Pin<&mut Self>, key: &QString) {

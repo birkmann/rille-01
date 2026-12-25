@@ -274,9 +274,17 @@ Item {
     // analyzed): the list keeps its scroll position and current row, unlike
     // opening a source, searching or sorting, which start at the top.
     function refreshInPlace() {
+        updateInPlace(() => tracks.refresh())
+    }
+
+    // Runs `update` on the track list: it stays where it was scrolled to,
+    // and the current row stays on its track when the order changes.
+    function updateInPlace(update) {
         var x = list.contentX, y = list.contentY, cur = list.currentIndex
-        tracks.refresh()
-        list.currentIndex = cur < list.count ? cur : -1
+        var token = cur >= 0 ? tracks.pathToken(cur) : -1
+        update()
+        var row = token >= 0 ? tracks.rowOfPath(token) : -1
+        list.currentIndex = row >= 0 ? row : (folderMode || cur >= list.count ? -1 : cur)
         list.contentX = x
         // Fewer rows than before: no further than the new end.
         var maxY = list.originY + list.contentHeight + list.bottomMargin - list.height
@@ -394,7 +402,8 @@ Item {
     BrowserTreeModel {
         id: tree
         Component.onCompleted: refresh()
-        onModelReset: browser.syncSourceRow()
+        onRowsInserted: Qt.callLater(browser.syncSourceRow)
+        onRowsRemoved: Qt.callLater(browser.syncSourceRow)
     }
     Connections {
         target: AppController
@@ -413,7 +422,10 @@ Item {
             tracks.updateChanged()
         }
         function onFolderRevisionChanged() {
-            tracks.updateFolder()
+            browser.updateInPlace(() => tracks.updateFolder())
+        }
+        function onExplorerRevisionChanged() {
+            tree.refresh()
         }
         function onBeatportRevisionChanged() {
             if (browser.beatportMode)

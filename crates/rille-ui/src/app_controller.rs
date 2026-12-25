@@ -44,6 +44,8 @@ pub mod qobject {
         /// Bumped when tags of an explorer folder's files were read (see
         /// `TrackListModel::updateFolder`).
         #[qproperty(i32, folder_revision, cxx_name = "folderRevision")]
+        /// Bumped when the explorer tree has other folders.
+        #[qproperty(i32, explorer_revision, cxx_name = "explorerRevision")]
         #[qproperty(i32, analysis_done, cxx_name = "analysisDone")]
         #[qproperty(i32, analysis_total, cxx_name = "analysisTotal")]
         #[qproperty(i32, analysis_failed, cxx_name = "analysisFailed")]
@@ -511,6 +513,7 @@ pub struct AppControllerRust {
     browser_action_seq: i32,
     tracks_revision: i32,
     folder_revision: i32,
+    explorer_revision: i32,
     analysis_done: i32,
     analysis_total: i32,
     analysis_failed: i32,
@@ -619,7 +622,7 @@ impl qobject::AppController {
 
     fn analyze_folder(&self, token: i64, recursive: bool, force: bool) {
         if let (Some(app), Some(dir)) = (app(), token_path(token)) {
-            app.analyze_paths(rille_app::explorer::audio_files(&dir, recursive), force);
+            app.analyze_folder(&dir, recursive, force);
         }
     }
 
@@ -896,6 +899,14 @@ impl qobject::AppController {
                     crate::global::push_folder_changed(dir);
                     let r = *self.folder_revision() + 1;
                     self.as_mut().set_folder_revision(r);
+                }
+                UiEvent::FolderViewReady => {
+                    let r = *self.folder_revision() + 1;
+                    self.as_mut().set_folder_revision(r);
+                }
+                UiEvent::ExplorerChanged => {
+                    let r = *self.explorer_revision() + 1;
+                    self.as_mut().set_explorer_revision(r);
                 }
                 UiEvent::ImportProgress { done, total, timing } => {
                     self.as_mut().rust_mut().import =

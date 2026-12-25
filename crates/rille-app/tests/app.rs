@@ -952,3 +952,53 @@ fn stick_folders_browse_and_load_without_importing() {
     assert!(!rows[0].guest && rows[0].analyzed);
     app.shutdown();
 }
+
+#[test]
+fn big_folders_are_read_in_the_background() {
+    use rille_app::FolderQuery;
+    const FILES: usize = 30_000;
+    let dir = tempfile::tempdir().unwrap();
+    let stick = dir.path().join("stick");
+    std::fs::create_dir_all(stick.join("Sub")).unwrap();
+    for i in 0..FILES {
+        std::fs::write(stick.join(format!("Artist {} - Title {i}.mp3", i % 100)), b"").unwrap();
+    }
+    let app = start(dir.path());
+    let query = |dir: &Path, search: &str, sort| FolderQuery { dir: dir.to_owned(), search: search.into(), sort };
+    let take = |q: &FolderQuery| {
+        let mut view = None;
+        wait_for("folder rows", 30.0, || {
+            view = app.take_folder_view(q);
+            view.is_some()
+        });
+        view.unwrap()
+    };
+
+    // Asking never waits for the disk, however often.
+    let all = query(&stick, "", Some((SortKey::Artist, false)));
+    let t = std::time::Instant::now();
+    for _ in 0..50 {
+        app.request_folder_view(all.clone());
+        let _ = app.subfolders(&stick);
+    }
+    assert!(t.elapsed().as_millis() < 250, "asking took {:?}", t.elapsed());
+    let view = take(&all);
+    assert_eq!(view.rows.len(), FILES);
+    assert_eq!(view.canon, stick.canonicalize().unwrap());
+    assert!(view.rows.windows(2).all(|w| w[0].artist.to_lowercase() <= w[1].artist.to_lowercase()));
+    wait_for("subfolders", 30.0, || app.subfolders(&stick).is_some());
+    assert_eq!(*app.subfolders(&stick).unwrap(), [stick.join("Sub")]);
+
+    // Only the last request counts.
+    let found = query(&stick, "title 29999", None);
+    app.request_folder_view(all.clone());
+    app.request_folder_view(found.clone());
+    assert_eq!(take(&found).rows.len(), 1);
+    assert!(app.take_folder_view(&all).is_none());
+
+    // A drive pulled out: an empty folder, no error.
+    let gone = query(&dir.path().join("gone"), "", None);
+    app.request_folder_view(gone.clone());
+    assert!(take(&gone).rows.is_empty());
+    app.shutdown();
+}

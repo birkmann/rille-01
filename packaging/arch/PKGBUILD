@@ -9,6 +9,9 @@ arch=('x86_64')
 license=('GPL-3.0-or-later')
 depends=('qt6-base' 'qt6-declarative' 'hicolor-icon-theme' 'pipewire' 'alsa-lib' 'jack' 'systemd-libs')
 makedepends=('rust' 'cargo' 'clang' 'cmake')
+# makepkg's -flto makes GCC-only objects of the C and C++ dependencies, which
+# Rust's linker cannot read (undefined sqlite3 and signalsmith symbols).
+options=('!lto')
 source=()
 sha256sums=()
 

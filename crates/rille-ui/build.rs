@@ -48,6 +48,11 @@ fn main() {
         .qt_module("QuickControls2")
         .files(BRIDGES)
         .qrc_resources(FONTS.iter().copied());
+    let builder = if std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "linux") {
+        builder.qt_module("DBus").cpp_file("src/awake.cpp")
+    } else {
+        builder
+    };
     // SAFETY: only silences a GCC 16 warning triggered inside Qt headers; it
     // does not change how anything is compiled or linked.
     let builder = unsafe {

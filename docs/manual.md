@@ -23,6 +23,9 @@ The drum machine and controllers have pages of their own:
 3. Press **SYNC** on the deck you bring in: it plays in tempo and in phase with
    the master deck.
 
+On Linux the screen stays on and unlocked while a deck or the drum machine
+plays or rille records, and for five minutes after.
+
 ## Keyboard
 
 While not typing in the search field:

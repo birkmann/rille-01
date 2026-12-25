@@ -1,6 +1,7 @@
 //! Application entry point: starts the app core, then the QML UI.
 
 mod app_controller;
+mod awake;
 mod deck_controller;
 mod global;
 mod models;

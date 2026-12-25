@@ -21,6 +21,8 @@ finish-args:
   - --socket=wayland
   - --socket=fallback-x11
   - --device=dri
+  # Keeps the screen on while music plays.
+  - --talk-name=org.freedesktop.ScreenSaver
   # Audio through PipeWire (and its JACK/ALSA layers). Not --socket=pipewire:
   # older flatpak versions, including the one that builds the bundle, reject it.
   - --filesystem=xdg-run/pipewire-0

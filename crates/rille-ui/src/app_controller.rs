@@ -834,6 +834,7 @@ impl qobject::AppController {
             self.as_mut().set_recording_time(QString::from(time));
             self.as_mut().set_recording_file(QString::from(file));
         }
+        crate::awake::update(s.drums.playing || s.decks.iter().any(|d| d.playing) || app.recording().is_some());
         let battery = crate::power::current();
         self.as_mut().set_on_battery(battery.is_some_and(|b| b.on_battery));
         self.as_mut().set_battery_percent(battery.map_or(-1, |b| b.percent.round() as i32));
